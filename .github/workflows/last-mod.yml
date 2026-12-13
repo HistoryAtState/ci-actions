@@ -16,6 +16,14 @@ on:
           match `include`. Defaults to the build/packaging XML at the repo root.
         type: string
         default: 'build.xml build.properties.xml expath-pkg.xml repo.xml'
+      rollup:
+        description: >-
+          Also keep a `.folder.xml` entry in each folder of .last-modified/:
+          the date of the latest commit that added, changed or deleted a
+          tracked file anywhere below that folder. Lets a reader date a whole
+          folder from one entry instead of reading every file's.
+        type: boolean
+        default: false
 
 jobs:
     generate-lastmod:
@@ -29,9 +37,12 @@ jobs:
                 INCLUDE: ${{ inputs.include }}
                 EXCLUDE: ${{ inputs.exclude }}
                 DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+                ROLLUP: ${{ inputs.rollup }}
               run: |
                     # Patterns must not be expanded against the working tree.
                     set -f
+                    # folder -> latest commit time (seconds) below it, for ROLLUP
+                    declare -A rollup=()
 
                     matches_any() {
                         local path=$1 pattern
@@ -67,6 +78,22 @@ jobs:
                     while IFS= read -r -d '' file; do
                     if ! is_tracked "$file"; then
                         continue
+                    fi
+
+                    # Every folder above a changed (or deleted) file takes the
+                    # date of its latest such commit; written after the loop.
+                    if [ "$ROLLUP" = "true" ]; then
+                        if ! seconds=$(git log -1 --format=%ct -- "$file"); then
+                            echo "Error: Failed to get git log for '$file'" >&2
+                            exit 1
+                        fi
+                        folder=$(dirname "$file")
+                        while [ "$folder" != "." ]; do
+                            if [ "${rollup[$folder]:-0}" -lt "$seconds" ]; then
+                                rollup[$folder]=$seconds
+                            fi
+                            folder=$(dirname "$folder")
+                        done
                     fi
                     
                     if [ ! -f "$file" ]; then
@@ -125,10 +152,34 @@ jobs:
                     echo "Successfully created .last-modified/$file"
                     done < "$RUNNER_TEMP/changed-files"
 
+                    # Folder entries: the later of the date already recorded
+                    # and the latest change found on this branch.
+                    for folder in "${!rollup[@]}"; do
+                        out=".last-modified/$folder/.folder.xml"
+                        seconds=${rollup[$folder]}
+                        if [ -f "$out" ]; then
+                            recorded=$(sed -n 's/.*seconds_since_epoch="\([0-9]*\)".*/\1/p' "$out")
+                            if [ -n "$recorded" ] && [ "$recorded" -gt "$seconds" ]; then
+                                seconds=$recorded
+                            fi
+                        fi
+                        if [[ "$OSTYPE" == "darwin"* ]]; then
+                            datetime=$(date -u -r "$seconds" +%Y-%m-%dT%H:%M:%SZ)
+                        else
+                            datetime=$(date -u -d "@$seconds" +%Y-%m-%dT%H:%M:%SZ)
+                        fi
+                        mkdir -p ".last-modified/$folder"
+                        printf '<?xml version="1.0" encoding="UTF-8"?>\n<last-modified xml:id="%s" seconds_since_epoch="%s" folder="true">%s</last-modified>\n' \
+                            "${folder//\//0x2F}0x2F.folder" "$seconds" "$datetime" > "$out"
+                        echo "Updated $out"
+                    done
+
                     # Prune entries that are no longer covered by include/exclude
                     # (e.g. stubs for package.json created by earlier versions).
                     if [ -d .last-modified ]; then
                         while IFS= read -r -d '' entry; do
+                            # folder entries (rollup) mirror no file
+                            [[ "$entry" == */.folder.xml ]] && continue
                             if ! is_tracked "${entry#.last-modified/}"; then
                                 rm -- "$entry"
                                 echo "Pruned $entry"
